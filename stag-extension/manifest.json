@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "STAG Zápis na termín",
+  "version": "1.0.0",
+  "description": "Automatický zápis na zkouškový termín v IS/STAG portálu.",
+  "permissions": ["storage", "scripting", "activeTab"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "STAG zápis" },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}
