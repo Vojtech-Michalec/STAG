@@ -80,8 +80,3 @@ Pokud ikonka ukazuje „!“, nejsi na stránce se zápisem, nebo stránka ješt
 
 Stáhni novou verzi do stejné složky, otevři stránku rozšíření a u „STAG Zápis na termín“ klikni na
 šipku pro obnovení. Potom obnov stránku se zápisem (F5).
-
-## Bez rozšíření
-
-`kod.js` je původní skript, který jde vložit přímo do konzole (F12, záložka Konzole).
-ID termínu a čas startu se v něm nastavují ručně.
