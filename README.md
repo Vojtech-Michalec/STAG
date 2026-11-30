@@ -55,10 +55,10 @@ Ikonku pak můžeš přetažením posunout na jiné místo lišty.
 
 1. Přihlas se do STAG portálu a otevři stránku **Zápis na termíny** (Moje studium, Zkoušky).
 2. Klikni na ikonku rozšíření. Vpravo nahoře se otevře panel.
-3. Vyber předmět a zaškrtni jeden nebo víc termínů. Když jich zaškrtneš víc, zkouší se v pořadí shora.
+3. Vyber předmět a zaškrtni jeden nebo víc termínů. Když jich zaškrtneš víc, zkouší se v pořadí,
+   v jakém je zaškrtneš (u termínu se ukáže číslo). Pořadí změníš tak, že termín odškrtneš a zaškrtneš znovu.
 4. **Začátek zápisu** se vyplní sám podle „Start zápisu“ u termínu. Dá se upravit ručně.
 5. Nastav, kolik sekund dřív začít, interval mezi požadavky a po jak dlouhé době to vzdát.
-   Před ostrým zápisem si to můžeš vyzkoušet ve **zkušebním režimu**.
 6. Klikni na **Spustit**. Panel ukazuje odpočet a log a úlohu jde kdykoli zastavit.
 
 Nastavení se ukládá. Když stránku obnovíš nebo zavřeš a znovu otevřeš, úloha pokračuje.
