@@ -20,11 +20,17 @@
 
   function init() {
 
-  const URL_STRANKY = location.pathname; // stránka Zápis na termíny daného portálu
+  // Stránka Zápis na termíny i s parametry (?...). Pozor: po kliknutí na Zapsat/Odepsat zůstane
+  // v adrese akce (pc_phase=action) a její opakované stahování by akci provedlo znovu -> pak jen cesta.
+  const URL_STRANKY = (() => {
+    const u = new URL(location.href);
+    u.hash = '';
+    return u.searchParams.get('pc_phase') === 'action' ? u.pathname : u.href;
+  })();
   const KEY_JOB = 'stagJob';
   const KEY_LOG = 'stagLog';
   const KEY_OPEN = 'stagPanelOpen';
-  const DEFAULTS = { earlySec: 3, intervalMs: 400, giveUpSec: 180, dryRun: false };
+  const DEFAULTS = { earlySec: 3, intervalMs: 400, giveUpSec: 180 };
 
   let offset = 0;
   let runToken = 0;
@@ -92,6 +98,16 @@
     return ts ? { ts, text: clean(usek.match(/^.*?\d{1,2}:\d{2}/)?.[0] || usek) } : null;
   }
 
+  // Obsazenost má tři čísla (obsazeno/kapacita, "-" = bez limitu):
+  //   terminu = jen studenti tohoto předmětu, grupy = celá skupina předmětů, celkove = celý termín.
+  // Limit může být na kterékoli úrovni (např. "1/2" u předmětu), termín je plný, když je plná kterákoli.
+  function obsazenost(tr) {
+    const cislo = druh => clean(tr.querySelector(`[class*="terminy-volnych-${druh}-"]`)?.textContent);
+    const casti = [['předmět', cislo('terminu')], ['skupina', cislo('grupy')], ['termín', cislo('celkove')]]
+      .filter(([, v]) => v);
+    return casti.map(([k, v]) => `${k} ${v}`).join(', ');
+  }
+
   // Seznam předmětů a jejich termínů z aktuální stránky
   function nactiPredmety(doc) {
     const predmety = [];
@@ -118,7 +134,7 @@
         datum: iDatum >= 0 ? clean(tds[iDatum].textContent) : '',
         typ: iDatum >= 0 ? clean(tds[iDatum + 1]?.textContent) : '',
         mistnost: clean(tr.querySelector('td a[href*="mistnost"]')?.textContent),
-        obsazeni: clean(tr.querySelector('.terminy-volnych-terminu-99, [class*="terminy-volnych-terminu-"]')?.textContent),
+        obsazeni: obsazenost(tr),
         stav: startM ? startM.text : stav,
         start: startM ? startM.ts : null,
       });
@@ -128,9 +144,20 @@
     return vysledek;
   }
 
-  async function nacti() {
-    const r = await fetch(URL_STRANKY, { cache: 'no-store', credentials: 'include' });
-    return new DOMParser().parseFromString(await r.text(), 'text/html');
+  // Při náporu STAG odpovídá i 10+ s, proto má každý požadavek časový limit.
+  async function nacti(timeoutMs = 20_000) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch(URL_STRANKY, { cache: 'no-store', credentials: 'include', signal: ctrl.signal });
+      if (!r.ok) throw new Error(`server vrátil chybu ${r.status}`);
+      return new DOMParser().parseFromString(await r.text(), 'text/html');
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error(`nepřišla odpověď do ${timeoutMs / 1000} s`);
+      throw e;
+    } finally {
+      clearTimeout(t);
+    }
   }
 
   function stavZapsani(doc, terminy) {
@@ -145,13 +172,21 @@
     return null;
   }
 
-  async function syncCasu() {
+  async function syncCasu(job) {
     try {
       const t0 = Date.now();
       const r = await fetch(URL_STRANKY, { method: 'HEAD', cache: 'no-store', credentials: 'include' });
       const t1 = Date.now();
       const d = r.headers.get('Date');
-      if (d) offset = new Date(d).getTime() + 500 - (t0 + t1) / 2;
+      if (!d) throw new Error('bez hlavičky Date');
+      // Při pomalé odpovědi je výpočet nepřesný (viděno: 16 s odezva -> "rozdíl" 4,5 s)
+      if (t1 - t0 > 1500) {
+        log(`Server odpovídá pomalu (${t1 - t0} ms), rozdíl hodin neměním (${Math.round(offset)} ms).`, 'warn');
+        return;
+      }
+      offset = new Date(d).getTime() + 500 - (t0 + t1) / 2;
+      job.offset = offset; // po obnovení stránky se použije uložený
+      await store.set(KEY_JOB, job);
       log(`Rozdíl hodin vůči serveru: ${Math.round(offset)} ms`);
     } catch {
       log('Synchronizace času se nepovedla, jedu podle svých hodin.');
@@ -181,10 +216,16 @@
     render();
   }
 
+  // Kolik požadavků smí zároveň čekat na odpověď. Víc ne: prohlížeč má na server ~6 spojení
+  // a zbytek musí zůstat volný pro kliknutí na Zapsat (i ruční).
+  const MAX_SOUBEZNE = 4;
+
   async function spust(job) {
     const token = ++runToken;
     const alive = () => token === runToken;
     const START = job.start;
+    const KONEC = START + job.giveUpSec * 1000;
+    if (job.offset != null) offset = job.offset;
 
     const doc0 = document; // aktuální stránka
     const nalezene = job.terminy.filter(id => radek(doc0, id));
@@ -192,13 +233,16 @@
     const s0 = stavZapsani(doc0, job.terminy);
     if (s0) return konec(job, `Hotovo, ${s0}.`, 'ok');
 
-    await syncCasu();
-    if (!alive()) return;
+    // Hodiny jen při čekání; během pokusů (např. po obnovení stránky) by to jen zdržovalo.
+    if (now() < START - job.earlySec * 1000 - 5000) {
+      await syncCasu(job);
+      if (!alive()) return;
+    }
 
-    if (now() > START + job.giveUpSec * 1000)
+    if (now() > KONEC)
       return konec(job, 'Čas zápisu už minul (po limitu). Úloha ukončena.', 'err');
 
-    log(`Čekám na ${fmt(START)}${job.dryRun ? ' (zkušební režim)' : ''}`);
+    log(`Čekám na ${fmt(START)}`);
     let ping = Date.now();
     while (alive() && now() < START - job.earlySec * 1000) {
       if (Date.now() - ping > 4 * 60_000) {
@@ -210,35 +254,50 @@
     }
     if (!alive()) return;
 
-    log('Startuji pokusy.');
-    let pokusy = 0;
-    while (alive() && now() < START + job.giveUpSec * 1000) {
-      try {
-        pokusy++;
-        const doc = await nacti();
-        if (!alive()) return;
-        if (!doc.querySelector('.terminy-termin-row'))
-          return konec(job, 'Stránka bez tabulky termínů, asi vypršelo přihlášení. Přihlas se a spusť znovu.', 'err');
-        const s = stavZapsani(doc, job.terminy);
-        if (s) return konec(job, `Hotovo, ${s}.`, 'ok');
-        for (const id of job.terminy) {
-          const a = tlacitko(radek(doc, id), TXT_ZAPSAT);
-          if (a) {
-            const href = new URL(a.getAttribute('href'), location.origin).href;
-            if (job.dryRun) return konec(job, `Zkušební režim: termín ${id} má tlačítko Zapsat (pokus ${pokusy}).`, 'ok');
-            log(`Termín ${id} má tlačítko Zapsat, klikám (pokus ${pokusy}).`, 'ok');
-            await store.set(KEY_JOB, job); // po načtení stránky se ověří výsledek
-            location.href = href;
-            return;
-          }
+    // Pokusy: každý interval nový požadavek, i když předchozí ještě visí (max MAX_SOUBEZNE naráz).
+    // Vyhrává první odpověď, která ukáže Zapsat nebo zápis. Zaseknutý požadavek tak nic neblokuje.
+    let pokusy = 0, bezi = 0, bezTabulky = 0, hotovo = false;
+    const zpracuj = async (doc, pokus) => {
+      if (hotovo || !alive()) return;
+      if (!doc.querySelector('.terminy-termin-row')) {
+        if (++bezTabulky >= 5) {
+          hotovo = true;
+          return konec(job, 'Stránka opakovaně bez tabulky termínů, asi vypršelo přihlášení. Přihlas se a spusť znovu.', 'err');
         }
-        if (pokusy % 10 === 0) log(`Pokus ${pokusy}, tlačítko Zapsat zatím není.`);
-      } catch (e) {
-        log('Chyba sítě, zkouším znovu: ' + e.message, 'err');
+        return log(`Pokus ${pokus}: stránka bez tabulky termínů, zkouším dál.`, 'warn');
+      }
+      bezTabulky = 0;
+      const s = stavZapsani(doc, job.terminy);
+      if (s) { hotovo = true; return konec(job, `Hotovo, ${s}.`, 'ok'); }
+      for (const id of job.terminy) {
+        const a = tlacitko(radek(doc, id), TXT_ZAPSAT);
+        if (!a) continue;
+        hotovo = true;
+        log(`Termín ${id} má tlačítko Zapsat, klikám (pokus ${pokus}).`, 'ok');
+        await store.set(KEY_JOB, job); // po načtení stránky se ověří výsledek
+        location.href = new URL(a.getAttribute('href'), URL_STRANKY).href;
+        return;
+      }
+      if (pokus && pokus % 10 === 0) log(`Pokus ${pokus}, tlačítko Zapsat zatím není.`);
+    };
+
+    log('Startuji pokusy.');
+    await zpracuj(document, 0); // právě obnovená stránka už může mít Zapsat
+    while (!hotovo && alive() && now() < KONEC) {
+      if (bezi < MAX_SOUBEZNE) {
+        const pokus = ++pokusy;
+        bezi++;
+        nacti()
+          .then(doc => zpracuj(doc, pokus))
+          .catch(e => { if (!hotovo && alive()) log(`Pokus ${pokus}: STAG neodpověděl (${e.message}), zkouším dál.`, 'warn'); })
+          .finally(() => { bezi--; });
       }
       await sleep(job.intervalMs);
     }
-    if (alive()) konec(job, 'Časový limit vypršel, tlačítko Zapsat se neobjevilo.', 'err');
+    if (!hotovo && alive()) {
+      hotovo = true;
+      konec(job, 'Časový limit vypršel, tlačítko Zapsat se neobjevilo.', 'err');
+    }
   }
 
   // ------------------------------------------------------------------
@@ -283,6 +342,11 @@
     }
     .term:hover { background: #f6f8fa; }
     .term input { margin-top: 3px; }
+    .term .poradi {
+      flex: none; min-width: 18px; height: 18px; margin-top: 1px; border-radius: 9px;
+      background: #0969da; color: #fff; font-size: 11px; font-weight: 600; text-align: center; line-height: 18px;
+    }
+    .term .poradi:empty { visibility: hidden; }
     .term .main { font-weight: 500; }
     .term .sub { font-size: 12px; color: #656d76; }
     .term .start { color: #0969da; }
@@ -307,7 +371,7 @@
       font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
       max-height: 160px; overflow: auto; background: #f6f8fa; border-radius: 6px; padding: 6px 8px;
     }
-    .log .ok { color: #116329; } .log .err { color: #a40e26; }
+    .log .ok { color: #116329; } .log .err { color: #a40e26; } .log .warn { color: #9a6700; }
     .log .t { color: #8c959f; }
     .empty { color: #656d76; }
   </style>
@@ -355,7 +419,7 @@
         <div><span>Předmět</span>${esc(job.predmetLabel)}</div>
         <div><span>Termíny</span>${esc(job.terminyLabel.join(', '))}</div>
         <div><span>Start</span>${fmt(job.start)}</div>
-        <div><span>Nastavení</span>${job.earlySec} s předem, ${job.intervalMs} ms, limit ${job.giveUpSec} s${job.dryRun ? ', zkušebně' : ''}</div>
+        <div><span>Nastavení</span>${job.earlySec} s předem, ${job.intervalMs} ms, limit ${job.giveUpSec} s</div>
         <div class="countdown" id="cd"></div>
         <div class="hint">Nech tuto záložku otevřenou a v popředí, počítač nesmí usnout.</div>
         <button class="secondary" id="stop">Zastavit</button>
@@ -405,13 +469,14 @@
           ${p.terminy.map(t => `
             <label class="term">
               <input type="checkbox" value="${t.id}" ${form.terminy.includes(t.id) ? 'checked' : ''}>
-              <div>
+              <span class="poradi"></span>
+              <div style="flex:1">
                 <div class="main">${esc(t.datum)} · ${esc(t.typ)}${t.mistnost ? ' · ' + esc(t.mistnost) : ''}</div>
                 <div class="sub ${t.start ? 'start' : ''}">${esc(t.stav || '–')}${t.obsazeni ? ' · obsazeno ' + esc(t.obsazeni) : ''}</div>
               </div>
             </label>`).join('')}
         </div>
-        <div class="hint">Lze vybrat více termínů, zkouší se v pořadí shora.</div>
+        <div class="hint">Lze vybrat více termínů. Zkouší se v pořadí, v jakém je zaškrtneš (číslo vlevo). Pro změnu pořadí termín odškrtni a zaškrtni znovu.</div>
       </section>
       <section>
         <div class="field" style="margin-top:0">
@@ -424,7 +489,6 @@
           <div><label>Limit (s)</label><input type="number" id="giveup" min="10" step="10" value="${form.giveUpSec}"></div>
         </div>
         <div class="hint" id="rate"></div>
-        <label class="check"><input type="checkbox" id="dry" ${form.dryRun ? 'checked' : ''}> Zkušební režim (neklikne na Zapsat)</label>
         <button class="primary" id="go">Spustit</button>
       </section>`;
 
@@ -440,9 +504,17 @@
       form.start = null;
       renderForm();
     };
+    const updPoradi = () => root.querySelectorAll('.term').forEach(el => {
+      const i = form.terminy.indexOf(el.querySelector('input').value);
+      el.querySelector('.poradi').textContent = i >= 0 ? i + 1 : '';
+    });
     root.querySelectorAll('.term input').forEach(cb => {
       cb.onchange = () => {
-        form.terminy = [...root.querySelectorAll('.term input:checked')].map(x => x.value);
+        // pořadí = pořadí zaškrtnutí
+        form.terminy = cb.checked
+          ? [...form.terminy.filter(id => id !== cb.value), cb.value]
+          : form.terminy.filter(id => id !== cb.value);
+        updPoradi();
         const starty = p.terminy.filter(t => form.terminy.includes(t.id) && t.start).map(t => t.start);
         if (starty.length) {
           form.start = Math.min(...starty);
@@ -455,9 +527,8 @@
     $('#early').oninput = e => { form.earlySec = Math.max(0, +e.target.value || 0); updRate(); };
     $('#interval').oninput = e => { form.intervalMs = Math.max(100, +e.target.value || 400); updRate(); };
     $('#giveup').oninput = e => { form.giveUpSec = Math.max(10, +e.target.value || 180); updRate(); };
-    $('#dry').onchange = e => { form.dryRun = e.target.checked; };
     $('#go').onclick = async () => {
-      const zvolene = p.terminy.filter(t => form.terminy.includes(t.id));
+      const zvolene = form.terminy.map(id => p.terminy.find(t => t.id === id)).filter(Boolean);
       job = {
         active: true,
         origin: location.origin,
@@ -469,7 +540,6 @@
         earlySec: form.earlySec,
         intervalMs: form.intervalMs,
         giveUpSec: form.giveUpSec,
-        dryRun: form.dryRun,
       };
       logLines = [];
       await store.set(KEY_JOB, job);
@@ -477,6 +547,7 @@
       render();
       spust(job);
     };
+    updPoradi();
     updRate();
   }
 
@@ -506,7 +577,6 @@
         earlySec: job.earlySec ?? DEFAULTS.earlySec,
         intervalMs: job.intervalMs ?? DEFAULTS.intervalMs,
         giveUpSec: job.giveUpSec ?? DEFAULTS.giveUpSec,
-        dryRun: !!job.dryRun,
       };
     }
 
